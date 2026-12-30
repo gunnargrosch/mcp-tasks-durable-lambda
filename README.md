@@ -8,7 +8,7 @@ It's built on [remote-mcp-oauth-aws](https://github.com/gunnargrosch/remote-mcp-
 
 ## Quick start
 
-You need an AWS account in a [Region that supports Lambda durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html), the [CDK bootstrapped](https://docs.aws.amazon.com/cdk/v2/guide/bootstrapping.html) there, and Node.js 22.
+You need an AWS account in a [Region that supports Lambda durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html), the [CDK bootstrapped](https://docs.aws.amazon.com/cdk/v2/guide/bootstrapping.html) there, and Node.js 22. The deploy uses the Region of your AWS CLI profile. If that default Region doesn't support durable functions, set `AWS_REGION` for the commands below, for example `AWS_REGION=eu-west-1 npm run deploy`.
 
 ```bash
 git clone https://github.com/gunnargrosch/mcp-tasks-durable-lambda.git
