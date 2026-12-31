@@ -35,8 +35,11 @@ export type StarterContext = z.infer<typeof starterContext>;
 
 export interface StarterDeps {
   table: TaskTable;
-  /** Your work. It gets the context and a function that sets the progress message clients show. Return the text to give the model. */
-  work: (context: StarterContext, status: (message: string) => Promise<boolean>) => Promise<string>;
+  /**
+   * Your work. It gets the context, a function that sets the progress message clients show, and the task ID, which is unique per
+   * task and works as the idempotency key for anything with an external effect. Return the text to give the model.
+   */
+  work: (context: StarterContext, status: (message: string) => Promise<boolean>, taskId: string) => Promise<string>;
 }
 
 export function starterJob(deps: StarterDeps) {
@@ -60,7 +63,7 @@ export function starterJob(deps: StarterDeps) {
     let result: CallToolResult;
     let outcome: string;
     try {
-      const text = await context.step('work', () => deps.work(args.data, writer.status));
+      const text = await context.step('work', () => deps.work(args.data, writer.status, event.taskId));
       result = { content: [{ type: 'text', text }] };
       outcome = 'done';
     } catch (error) {

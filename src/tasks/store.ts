@@ -52,13 +52,19 @@ export class DurableTaskStore implements TaskStore {
     await this.table.create(record);
     let executionArn: string | undefined;
     try {
-      ({ executionArn } = await this.executions.start(record.taskId));
+      ({ executionArn } = await this.startExecution(record.taskId));
     } catch (error) {
       // The task exists, so it has to settle: a client polling it would otherwise wait for work that never started.
       const message = 'The task could not be started';
       this.log('task_start_failed', { taskId: record.taskId, error: errorText(error) });
-      const failed = await mutate(this.table, record.taskId, this.now, (r) =>
-        (isTerminal(r) ? undefined : { ...r, status: 'failed', statusMessage: message, error: { code: -32603, message } }));
+      // `settled` is true only when this call wrote `failed`. A job that ran to the end while the start was retried has already
+      // settled the task, and its execution is not a leftover to stop.
+      let settled = false;
+      const failed = await mutate(this.table, record.taskId, this.now, (r) => {
+        settled = !isTerminal(r);
+        return settled ? { ...r, status: 'failed', statusMessage: message, error: { code: -32603, message } } : undefined;
+      });
+      if (settled) await this.stopLeftover(record.taskId);
       return snapshot(failed ?? record);
     }
     if (!executionArn) return snapshot(record);
@@ -69,6 +75,39 @@ export class DurableTaskStore implements TaskStore {
       // The execution is running, so the task is not failed. Without the ARN, `cancel` finds the execution by name (its task id).
       this.log('task_arn_not_saved', { taskId: record.taskId, error: errorText(error) });
       return snapshot(record);
+    }
+  }
+
+  /**
+   * A failed start can be ambiguous: Lambda may have accepted the Invoke and the response got lost on the way back. The execution
+   * name is the task ID, so starting again with the same payload returns that execution instead of making a second one. The
+   * task is settled `failed` only when the second start fails too.
+   *
+   * A 4xx answer is different. Lambda refused the request (throttling, missing permission, bad parameters), so nothing started and
+   * an immediate second call would get the same answer; the SDK has already retried throttling. Anything else is retried: a
+   * timeout, a dropped connection, a 5xx, or a status other than 202.
+   */
+  private async startExecution(taskId: string) {
+    try {
+      return await this.executions.start(taskId);
+    } catch (error) {
+      if (refusedByLambda(error)) throw error;
+      this.log('task_start_retry', { taskId, error: errorText(error) });
+      return this.executions.start(taskId);
+    }
+  }
+
+  /**
+   * After a start fails twice, Lambda may still have accepted one of the Invokes. The task is settled `failed` by now, so a job
+   * that begins later stops at its first check. Look the execution up by name and stop it, so a failed task has no work running.
+   * Best effort: if Lambda can't be reached for this either, the task stays failed.
+   */
+  private async stopLeftover(taskId: string) {
+    try {
+      const arn = await this.executions.find(taskId);
+      if (arn) await this.executions.stop(arn);
+    } catch (error) {
+      this.log('task_leftover_not_stopped', { taskId, error: errorText(error) });
     }
   }
 
@@ -193,6 +232,12 @@ const EXECUTION_CHECK_AFTER_MS = 15_000;
 const ENDED_WITHOUT_SETTLING: ReadonlySet<string> = new Set(['SUCCEEDED', 'FAILED', 'TIMED_OUT', 'STOPPED']);
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** True when Lambda answered the request with a 4xx status, so it did not accept it. The AWS SDK puts the status on `$metadata`. */
+const refusedByLambda = (error: unknown) => {
+  const status = (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
+  return status !== undefined && status >= 400 && status < 500;
+};
 
 /** The `Task` fields every status shares. */
 export function snapshot(record: TaskRecord): Task {

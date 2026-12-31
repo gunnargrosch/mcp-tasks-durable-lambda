@@ -88,25 +88,28 @@ export function authorizationServer(deps: AuthServerDeps) {
     return new Response(null, { status, headers: { location: url.href, 'cache-control': 'no-store' } });
   };
 
+  const signAccessToken = (grant: GrantRecord, clientId: string, scopes: string[], resource: string, iat: number) => signer.sign({
+    iss: config.issuer, sub: grant.userId, aud: resource, client_id: clientId, scope: scopes.join(' '), gid: grant.grantId,
+    jti: randomUUID(), iat, exp: Math.min(iat + LIMITS.accessTokenSeconds, grant.expiresAt),
+  });
+  const refreshRecord = (grant: GrantRecord, clientId: string, resource: string, refreshToken: string, iat: number) => ({
+    tokenHash: sha256(refreshToken), grantId: grant.grantId, clientId, userId: grant.userId, scopes: grant.scopes, resource,
+    expiresAt: Math.min(iat + LIMITS.refreshTokenSeconds, grant.expiresAt),
+  });
+  const tokenResponse = (accessToken: string, refreshToken: string, scopes: string[], expiresIn: number) => json({
+    access_token: accessToken, token_type: 'Bearer', expires_in: expiresIn, refresh_token: refreshToken, scope: scopes.join(' '),
+  });
+
   /**
    * `scopes` go into the access token. The refresh token always keeps the grant's scopes (RFC 6749 section 6): a client that asks
    * for less on one refresh can ask for the rest on the next. Neither outlives the grant.
    */
   async function issueTokens(grant: GrantRecord, clientId: string, scopes: string[], resource: string) {
     const iat = now();
-    const accessToken = await signer.sign({
-      iss: config.issuer, sub: grant.userId, aud: resource, client_id: clientId, scope: scopes.join(' '), gid: grant.grantId,
-      jti: randomUUID(), iat, exp: Math.min(iat + LIMITS.accessTokenSeconds, grant.expiresAt),
-    });
+    const accessToken = await signAccessToken(grant, clientId, scopes, resource, iat);
     const refreshToken = randomToken();
-    await store.putRefreshToken({
-      tokenHash: sha256(refreshToken), grantId: grant.grantId, clientId, userId: grant.userId, scopes: grant.scopes, resource,
-      expiresAt: Math.min(iat + LIMITS.refreshTokenSeconds, grant.expiresAt),
-    });
-    return json({
-      access_token: accessToken, token_type: 'Bearer', expires_in: Math.min(LIMITS.accessTokenSeconds, grant.expiresAt - iat),
-      refresh_token: refreshToken, scope: scopes.join(' '),
-    });
+    await store.putRefreshToken(refreshRecord(grant, clientId, resource, refreshToken, iat));
+    return tokenResponse(accessToken, refreshToken, scopes, Math.min(LIMITS.accessTokenSeconds, grant.expiresAt - iat));
   }
 
   /** The grant behind a code or refresh token, when it's still in force for this client. */
@@ -339,20 +342,20 @@ export function authorizationServer(deps: AuthServerDeps) {
         const found = await store.getRefreshToken(tokenHash);
         if (!found) return refuse('invalid_grant', 'Invalid or expired refresh token');
         if (found.clientId !== clientId) return refuse('invalid_grant', 'Refresh token was issued to another client');
-        const result = await store.rotateRefreshToken(tokenHash);
-        if (result.kind === 'unknown') return refuse('invalid_grant', 'Invalid or expired refresh token');
-        if (result.kind === 'reused') {
-          // OAuth 2.1 reuse detection: a used refresh token coming back means it may have been copied, so the whole grant ends.
-          // Except within a few seconds of its first use: that's a client retrying after a lost response, not a thief.
-          const sinceUse = now() - (result.record.rotatedAt ?? 0);
-          if (sinceUse > LIMITS.refreshReuseGraceSeconds) {
-            await store.revokeGrant(result.record.grantId);
-            log('refresh_token_reused', { grantId: result.record.grantId, secondsSinceUse: sinceUse });
-          }
+        // OAuth 2.1 reuse detection: a used refresh token coming back after the grace window means it may have been copied, so
+        // the whole grant ends. Within the window it's a client retrying after a lost response, and gets a fresh token pair.
+        const refuseReuse = async (record: { grantId: string; rotatedAt?: number }) => {
+          const sinceUse = now() - (record.rotatedAt ?? 0);
+          await store.revokeGrant(record.grantId);
+          log('refresh_token_reused', { grantId: record.grantId, secondsSinceUse: sinceUse });
           return refuse('invalid_grant', 'Refresh token already used');
-        }
-        const record = result.record;
-        const grant = await activeGrant(record.grantId, clientId);
+        };
+        // Checked before the other checks, so a replay can't dodge reuse detection with a bad scope or a revoked grant.
+        if (found.rotatedAt !== undefined && now() - found.rotatedAt > LIMITS.refreshReuseGraceSeconds) return refuseReuse(found);
+        const retry = found.rotatedAt !== undefined;
+        // Everything a retry can't fix is checked before the token is spent. A disabled user, revoked grant or bad scope leaves
+        // the token usable for a proper request.
+        const grant = await activeGrant(found.grantId, clientId);
         if (!grant) return refuse('invalid_grant', 'The grant was revoked or has expired');
         // The user may have been disabled or deleted since they signed in. Checked here, so it costs one call per refresh.
         if (signIn.isActive && !(await signIn.isActive(grant.userId))) {
@@ -363,7 +366,26 @@ export function authorizationServer(deps: AuthServerDeps) {
         // Like /authorize, scopes this server doesn't have are left out. Asking for more than the grant is still refused.
         const asked = [...new Set((p.get('scope') ?? '').split(' ').filter((s) => supported.includes(s)))];
         if (asked.some((s) => !grant.scopes.includes(s))) return refuse('invalid_scope', 'A refresh cannot add scopes');
-        return issueTokens(grant, clientId, asked.length ? asked : grant.scopes, record.resource);
+        const scopes = asked.length ? asked : grant.scopes;
+        // Sign before touching the store, so a signing failure leaves the old token usable.
+        const iat = now();
+        const accessToken = await signAccessToken(grant, clientId, scopes, found.resource, iat);
+        const refreshToken = randomToken();
+        const replacement = refreshRecord(grant, clientId, found.resource, refreshToken, iat);
+        if (retry) {
+          await store.putRefreshToken(replacement);
+          log('refresh_token_retried', { grantId: grant.grantId, secondsSinceUse: now() - found.rotatedAt! });
+          return tokenResponse(accessToken, refreshToken, scopes, Math.min(LIMITS.accessTokenSeconds, grant.expiresAt - iat));
+        }
+        const result = await store.rotateRefreshToken(tokenHash, replacement);
+        if (result.kind === 'unknown') return refuse('invalid_grant', 'Invalid or expired refresh token');
+        if (result.kind === 'reused') {
+          if (now() - (result.record.rotatedAt ?? 0) > LIMITS.refreshReuseGraceSeconds) return refuseReuse(result.record);
+          // Another request rotated it while this one was checking. It's a retry too, so this one gets its own fresh pair.
+          await store.putRefreshToken(replacement);
+          log('refresh_token_retried', { grantId: grant.grantId, secondsSinceUse: now() - (result.record.rotatedAt ?? 0) });
+        }
+        return tokenResponse(accessToken, refreshToken, scopes, Math.min(LIMITS.accessTokenSeconds, grant.expiresAt - iat));
       }
 
       return refuse('unsupported_grant_type', 'Use authorization_code or refresh_token');

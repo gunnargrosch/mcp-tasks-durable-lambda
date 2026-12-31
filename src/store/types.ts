@@ -78,6 +78,12 @@ export type UseResult<T> =
   | { kind: 'reused'; record: T }
   | { kind: 'unknown' };
 
+/** A refresh token rotation also writes the replacement, so the two happen atomically. */
+export type RotateResult =
+  | { kind: 'used' }
+  | { kind: 'reused'; record: RefreshTokenRecord }
+  | { kind: 'unknown' };
+
 export interface Note {
   id: string;
   text: string;
@@ -109,8 +115,8 @@ export interface Store {
   putRefreshToken(token: RefreshTokenRecord): Promise<void>;
   /** Reads a refresh token without using it, so a refresh request can be checked before it spends the token. */
   getRefreshToken(tokenHash: string): Promise<RefreshTokenRecord | null>;
-  /** Marks the token used, once. A second call for the same token answers `reused`. */
-  rotateRefreshToken(tokenHash: string): Promise<UseResult<RefreshTokenRecord>>;
+  /** Marks the token used and stores its replacement in one atomic write. A second call answers `reused` and stores nothing. */
+  rotateRefreshToken(tokenHash: string, replacement: RefreshTokenRecord): Promise<RotateResult>;
 
   /** Adds one to a counter for the current window and returns the new count. For rate limits. */
   hit(key: string, windowSeconds: number): Promise<number>;

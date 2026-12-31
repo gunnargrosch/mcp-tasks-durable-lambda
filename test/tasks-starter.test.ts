@@ -7,7 +7,7 @@ import { FakeExecutions, formClient } from './taskHelpers.js';
 
 const PRINCIPAL = JSON.stringify(['client', 'ada', true]);
 
-async function runStarter(work: (input: string, status: (m: string) => Promise<boolean>) => Promise<string>, options: { cancelFirst?: boolean } = {}) {
+async function runStarter(work: (input: string, status: (m: string) => Promise<boolean>, taskId: string) => Promise<string>, options: { cancelFirst?: boolean } = {}) {
   const table = new MemoryTaskTable();
   const store = new DurableTaskStore(table, new FakeExecutions());
   const task = await store.create({
@@ -15,7 +15,7 @@ async function runStarter(work: (input: string, status: (m: string) => Promise<b
     context: { tool: 'my_tool', userId: 'ada', input: 'hello' },
   });
   if (options.cancelFirst) await store.cancel(task.taskId, { principal: PRINCIPAL });
-  const runner = new LocalDurableTestRunner({ handlerFunction: starterJob({ table, work: (context, status) => work(context.input, status) }) });
+  const runner = new LocalDurableTestRunner({ handlerFunction: starterJob({ table, work: (context, status, taskId) => work(context.input, status, taskId) }) });
   const result = (await runner.run({ payload: { taskId: task.taskId } })).getResult() as { outcome: string };
   return { result, task: await store.get(task.taskId, { principal: PRINCIPAL }) };
 }
@@ -35,6 +35,16 @@ describe('starterJob', () => {
     });
     expect(result.outcome).toBe('done');
     expect(task).toMatchObject({ status: 'completed', result: { content: [{ type: 'text', text: 'done: hello' }] } });
+  });
+
+  it('should give the work the task ID, to use as an idempotency key', async () => {
+    let seen = '';
+    const { task } = await runStarter(async (_input, _status, taskId) => {
+      seen = taskId;
+      return 'ok';
+    });
+    expect(seen).toMatch(/^[0-9a-f-]{36}$/);
+    expect(task?.taskId).toBe(seen);
   });
 
   it('should settle a tool error, not a failed task, when the work throws', async () => {

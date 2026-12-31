@@ -1,6 +1,7 @@
 import { SignJWT, generateKeyPair } from 'jose';
 import { describe, expect, it } from 'vitest';
 import { pkcePair } from '../src/oauth/crypto.js';
+import { LocalSigner } from '../src/signer/local.js';
 import { freshCode, ISSUER, mcpCall, signedInClient, testApp } from './helpers.js';
 
 const toolCall = (name: string, args: Record<string, unknown> = {}) => ['tools/call', { name, arguments: args }] as const;
@@ -72,17 +73,32 @@ describe('refresh tokens', () => {
     expect(t.logs.map((l) => l.event)).toContain('refresh_token_reused');
   });
 
-  it('should not end the grant when the same refresh token comes back within seconds, as a retry after a lost response does', async () => {
+  it('should give a fresh token pair when the same refresh token comes back within seconds, as a retry after a lost response does', async () => {
     const t = testApp();
     const { tokens, token } = await signedInClient(t);
     const [a, b] = await Promise.all([
       token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token }),
       token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token }),
     ]);
-    const statuses = [a.status, b.status].sort();
-    expect(statuses).toEqual([200, 400]);
-    const winner = (await (a.status === 200 ? a : b).json()) as { access_token: string };
-    expect((await mcpCall(t, winner.access_token, ...toolCall('list_notes'))).status).toBe(200);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    const aTokens = (await a.json()) as { access_token: string; refresh_token: string };
+    const bTokens = (await b.json()) as { access_token: string; refresh_token: string };
+    expect(aTokens.refresh_token).not.toBe(bTokens.refresh_token);
+    expect((await mcpCall(t, aTokens.access_token, ...toolCall('list_notes'))).status).toBe(200);
+    expect((await mcpCall(t, bTokens.access_token, ...toolCall('list_notes'))).status).toBe(200);
+  });
+
+  it('should give a fresh token pair when a spent refresh token is replayed within seconds', async () => {
+    const t = testApp();
+    const { tokens, token } = await signedInClient(t);
+    const first = await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+    expect(first.status).toBe(200);
+    const retry = await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+    expect(retry.status).toBe(200);
+    const retried = (await retry.json()) as { access_token: string; refresh_token: string };
+    expect((await mcpCall(t, retried.access_token, ...toolCall('list_notes'))).status).toBe(200);
+    expect((await token({ grant_type: 'refresh_token', refresh_token: retried.refresh_token })).status).toBe(200);
+    expect(t.logs.map((l) => l.event)).toContain('refresh_token_retried');
   });
 
   it('should not let a refresh add scopes', async () => {
@@ -90,6 +106,41 @@ describe('refresh tokens', () => {
     const { tokens, token } = await signedInClient(t, 'notes:read');
     const res = await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, scope: 'notes:read notes:write' });
     expect(await res.json()).toMatchObject({ error: 'invalid_scope' });
+    // The refused request didn't spend the token, so the client can still refresh with a scope it has.
+    expect((await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, scope: 'notes:read' })).status).toBe(200);
+  });
+
+  it('should still detect reuse when the replayed token asks for a scope the grant lacks', async () => {
+    const t = testApp();
+    const { tokens, token } = await signedInClient(t, 'notes:read');
+    const next = (await (await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token })).json()) as { access_token: string };
+    t.clock.now += 60;
+    const replay = await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, scope: 'notes:write' });
+    expect(await replay.json()).toMatchObject({ error: 'invalid_grant' });
+    expect(t.logs.map((l) => l.event)).toContain('refresh_token_reused');
+    expect((await mcpCall(t, next.access_token, ...toolCall('list_notes'))).status).toBe(401);
+  });
+
+  it('should not spend a refresh token when issuing the replacement fails', async () => {
+    // Arrange: the next token signature fails, as a KMS throttle would
+    const real = new LocalSigner();
+    let failing = false;
+    const signer = {
+      sign: (payload: Parameters<LocalSigner['sign']>[0]) => {
+        if (failing) { failing = false; return Promise.reject(new Error('KMS unavailable')); }
+        return real.sign(payload);
+      },
+      publicJwk: () => real.publicJwk(),
+    };
+    const t = testApp({ signer });
+    const { tokens, token } = await signedInClient(t);
+    failing = true;
+    // Act: refresh fails before the response, then the client retries with the same token
+    const failed = await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+    const retry = await token({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+    // Assert: the failure didn't spend the token
+    expect(failed.status).toBe(500);
+    expect(retry.status).toBe(200);
   });
 });
 

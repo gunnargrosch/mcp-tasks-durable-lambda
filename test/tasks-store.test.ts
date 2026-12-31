@@ -2,6 +2,7 @@ import type { InputRequests } from '@modelcontextprotocol/server/ext/tasks';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { DurableTaskStore, detailed } from '../src/tasks/store.js';
 import { MemoryTaskTable } from '../src/tasks/tables.js';
+import { mutate } from '../src/tasks/types.js';
 import { taskWriter } from '../src/tasks/writer.js';
 import { approveRequest, FakeExecutions, formClient } from './taskHelpers.js';
 
@@ -43,7 +44,80 @@ describe('DurableTaskStore', () => {
       executions.failStart = true;
       const task = await create();
       expect(task.status).toBe('failed');
+      expect(executions.startCalls).toBe(2); // the start was tried again before the task was settled
+      expect(executions.started).toEqual([]);
       expect(await store.get(task.taskId, ADA)).toMatchObject({ status: 'failed', error: { code: -32603 } });
+    });
+
+    it('should stop the execution when both starts lost their responses, so a failed task has no work running', async () => {
+      // Lambda accepted the Invoke both times and neither 202 arrived: an execution exists, and the task is settled failed.
+      executions.lostResponses = 2;
+      const task = await create();
+      expect(task.status).toBe('failed');
+      expect(executions.started).toEqual([task.taskId]);
+      expect(executions.found).toEqual([task.taskId]);
+      expect(executions.stopped).toEqual([executions.arnOnFind]);
+    });
+
+    it('should not stop an execution whose task finished while the start was being retried', async () => {
+      // The first Invoke was accepted and the job ran to the end before the second start failed: the task is completed, not failed.
+      executions.lostResponses = 1;
+      executions.failStart = false;
+      const start = executions.start.bind(executions);
+      executions.start = async (taskId: string) => {
+        if (executions.startCalls === 1) {
+          await mutate(table, taskId, () => clock.now, (r) => ({ ...r, status: 'completed', result: { content: [{ type: 'text', text: 'done' }] } }));
+          executions.failStart = true;
+        }
+        return start(taskId);
+      };
+      const task = await create();
+      expect(task.status).toBe('completed');
+      expect(executions.found).toEqual([]);
+      expect(executions.stopped).toEqual([]);
+    });
+
+    it('should not retry a start that Lambda refused with a client error', async () => {
+      executions.failStart = true;
+      executions.startErrorStatus = 403;
+      const task = await create();
+      expect(executions.startCalls).toBe(1);
+      expect(task.status).toBe('failed');
+    });
+
+    it('should stop nothing when no execution exists for the failed start', async () => {
+      executions.failStart = true;
+      executions.arnOnFind = undefined;
+      const task = await create();
+      expect(task.status).toBe('failed');
+      expect(executions.stopped).toEqual([]);
+    });
+
+    it('should still return the failed task when looking for the leftover execution fails', async () => {
+      executions.failStart = true;
+      executions.failFind = true;
+      const task = await create();
+      expect(task.status).toBe('failed');
+      expect(executions.stopped).toEqual([]);
+    });
+
+    it('should start again with the same task ID when the first start fails, and keep the task working', async () => {
+      executions.startFailures = 1;
+      const task = await create();
+      expect(task.status).toBe('working');
+      expect(executions.startCalls).toBe(2);
+      expect(executions.started).toEqual([task.taskId]);
+      expect(table.records.get(task.taskId)).toMatchObject({ status: 'working', executionArn: executions.arnOnStart });
+    });
+
+    it('should keep one execution and a working task when Lambda accepted the start but the response was lost', async () => {
+      // The Invoke went through and the 202 never arrived. Starting again with the same name finds that execution.
+      executions.lostResponses = 1;
+      const task = await create();
+      expect(executions.startCalls).toBe(2);
+      expect(executions.started).toEqual([task.taskId]);
+      expect(task.status).toBe('working');
+      expect(table.records.get(task.taskId)).toMatchObject({ status: 'working', executionArn: executions.arnOnStart });
     });
 
     it('should leave the task running when only saving the execution ARN fails', async () => {

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { clientResolver } from '../src/oauth/clients.js';
 import { pkcePair } from '../src/oauth/crypto.js';
 import { redirectMatches, redirectUriProblem } from '../src/oauth/redirect.js';
 import { isPublicAddress, safeGet } from '../src/oauth/safeFetch.js';
+import { MemoryStore } from '../src/store/memory.js';
 import { approve, ISSUER, testApp } from './helpers.js';
 
 const register = (t: ReturnType<typeof testApp>, body: unknown, ip = '203.0.113.9') =>
@@ -91,6 +93,27 @@ describe('Client ID Metadata Documents', () => {
     expect(await res.text()).toContain('different client_id');
   });
 
+  it('should not fetch a document from a non-default port, so /authorize cannot probe public ports', async () => {
+    const portUrl = 'https://client.example.com:8443/oauth/metadata.json';
+    const t = testApp({ documents: { [portUrl]: { ...doc, client_id: portUrl } } });
+    const res = await t.fetch(authorizeUrl(portUrl, 'http://127.0.0.1/callback'));
+    expect(res.status).toBe(400);
+    expect(t.fetched).toEqual([]);
+  });
+
+  it('should read max-age as its own directive, not the tail of s-maxage', async () => {
+    let fetches = 0;
+    let now = 1_800_000_000;
+    const resolve = clientResolver(new MemoryStore(() => now), async () => {
+      fetches++;
+      return { body: JSON.stringify({ ...doc, client_name: 'Example Agent' }), cacheControl: 'public, s-maxage=3600' };
+    }, () => now);
+    await resolve(docUrl);
+    now += 301; // no max-age given, so the default 5 minutes applies, not s-maxage
+    await resolve(docUrl);
+    expect(fetches).toBe(2);
+  });
+
   it('should cache the document instead of fetching it on every authorization', async () => {
     const t = testApp({ documents: { [docUrl]: doc } });
     await t.fetch(authorizeUrl(docUrl, 'http://127.0.0.1/callback'));
@@ -107,6 +130,7 @@ describe('the SSRF guard for metadata documents', () => {
     for (const ip of [
       '127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '0.0.0.0',
       '2002:7f00:1::1', '2001:0:4136:e378::1', '192.88.99.1', // 6to4, Teredo and the 6to4 relay
+      '::127.0.0.1', 'fec0::1', // IPv4-compatible and deprecated site-local
     ]) {
       expect(isPublicAddress(ip), ip).toBe(false);
     }

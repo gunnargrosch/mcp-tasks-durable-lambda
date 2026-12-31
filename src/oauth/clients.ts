@@ -33,7 +33,8 @@ export function metadataDocumentUrl(clientId: string): URL | null {
   if (!clientId.startsWith('https://')) return null;
   try {
     const url = new URL(clientId);
-    if (url.pathname === '/' || url.hash || url.username || url.password) return null;
+    // Only the default https port: this is fetched on behalf of an unauthenticated caller, so it must not probe other ports.
+    if (url.pathname === '/' || url.hash || url.username || url.password || url.port !== '') return null;
     return url;
   } catch {
     return null;
@@ -43,7 +44,7 @@ export function metadataDocumentUrl(clientId: string): URL | null {
 /** How long a fetched document may be reused: the document's `max-age`, between one minute and one hour, else five minutes. */
 function cacheSeconds(cacheControl: string | null): number {
   if (cacheControl && /no-store|no-cache/i.test(cacheControl)) return 60;
-  const maxAge = Number(/max-age=(\d+)/i.exec(cacheControl ?? '')?.[1]);
+  const maxAge = Number(/(?:^|,)\s*max-age\s*=\s*(\d+)/i.exec(cacheControl ?? '')?.[1]);
   return Number.isFinite(maxAge) ? Math.min(Math.max(maxAge, 60), 3600) : 300;
 }
 

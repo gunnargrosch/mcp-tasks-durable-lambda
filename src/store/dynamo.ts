@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { ConditionalCheckFailedException, DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import type { AuthRequest, ClientRecord, CodeRecord, GrantRecord, Note, RefreshTokenRecord, Store, UseResult } from './types.js';
+import { ConditionalCheckFailedException, DynamoDBClient, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
+import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import type { AuthRequest, ClientRecord, CodeRecord, GrantRecord, Note, RefreshTokenRecord, RotateResult, Store, UseResult } from './types.js';
 
 /**
  * One table, `pk` and `sk`, and a `ttl` attribute that DynamoDB uses to delete expired items. TTL deletion runs in the background
@@ -99,8 +99,40 @@ export class DynamoStore implements Store {
     return this.get<RefreshTokenRecord>(`REFRESH#${tokenHash}`);
   }
 
-  rotateRefreshToken(tokenHash: string) {
-    return this.useOnce<RefreshTokenRecord>(`REFRESH#${tokenHash}`, 'rotatedAt');
+  async rotateRefreshToken(tokenHash: string, replacement: RefreshTokenRecord): Promise<RotateResult> {
+    const now = this.now();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.db.send(new TransactWriteCommand({
+          TransactItems: [
+            {
+              Update: {
+                TableName: this.table, Key: { pk: `REFRESH#${tokenHash}`, sk: '-' },
+                UpdateExpression: 'SET #data.rotatedAt = :now',
+                ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(#data.rotatedAt) AND expiresAt > :now',
+                ExpressionAttributeNames: { '#data': 'data' }, ExpressionAttributeValues: { ':now': now },
+              },
+            },
+            {
+              Put: {
+                TableName: this.table, Item: { pk: `REFRESH#${replacement.tokenHash}`, sk: '-', data: replacement, expiresAt: replacement.expiresAt, ttl: replacement.expiresAt },
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
+          ],
+        }));
+        return { kind: 'used' };
+      } catch (error) {
+        if (!(error instanceof TransactionCanceledException)) throw error;
+        const reason = error.CancellationReasons?.[0]?.Code;
+        if (reason !== 'ConditionalCheckFailed' && reason !== 'TransactionConflict') throw error;
+        const record = await this.get<RefreshTokenRecord>(`REFRESH#${tokenHash}`);
+        if (record?.rotatedAt !== undefined) return { kind: 'reused', record };
+        if (reason === 'ConditionalCheckFailed') return { kind: 'unknown' };
+        // The other transaction may have rolled back without rotating the token; try ours again.
+        if (attempt === 2) throw error;
+      }
+    }
   }
 
   /**

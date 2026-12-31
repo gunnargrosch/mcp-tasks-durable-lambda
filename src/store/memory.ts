@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AuthRequest, ClientRecord, CodeRecord, GrantRecord, Note, RefreshTokenRecord, Store, UseResult } from './types.js';
+import type { AuthRequest, ClientRecord, CodeRecord, GrantRecord, Note, RefreshTokenRecord, RotateResult, Store, UseResult } from './types.js';
 
 /** The same behavior as the DynamoDB store, in memory. Used by the tests; `now` is injectable so tests can move time. */
 export class MemoryStore implements Store {
@@ -75,12 +75,13 @@ export class MemoryStore implements Store {
     const t = this.live(this.refresh.get(tokenHash));
     return t ? { ...t } : null;
   }
-  async rotateRefreshToken(tokenHash: string): Promise<UseResult<RefreshTokenRecord>> {
+  async rotateRefreshToken(tokenHash: string, replacement: RefreshTokenRecord): Promise<RotateResult> {
     const t = this.live(this.refresh.get(tokenHash));
     if (!t) return { kind: 'unknown' };
     if (t.rotatedAt !== undefined) return { kind: 'reused', record: { ...t } };
     t.rotatedAt = this.now();
-    return { kind: 'used', record: { ...t } };
+    this.refresh.set(replacement.tokenHash, { ...replacement });
+    return { kind: 'used' };
   }
 
   async hit(key: string, windowSeconds: number) {
